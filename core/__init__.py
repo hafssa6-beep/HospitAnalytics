@@ -1,0 +1,1 @@
+# Module métier et persistance pour HospitAnalytics BI.
