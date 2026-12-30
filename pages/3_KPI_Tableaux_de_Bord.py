@@ -4,7 +4,13 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from core.kpi import compute_kpi_summary, enrich_with_dms_and_year, suggest_mapping
+from core.kpi import (
+    compute_kpi_summary,
+    dataset_fingerprint,
+    enrich_with_dms_and_year,
+    is_activity_dataset,
+    suggest_mapping,
+)
 from core.ui import require_auth
 
 st.set_page_config(page_title="KPI & Tableaux de Bord",  layout="wide")
@@ -14,10 +20,22 @@ st.markdown(
     """
     <style>
     [data-testid="stMetricValue"] {
-        font-size: 1.55rem;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
+        font-size: clamp(1.05rem, 1.65vw, 1.5rem);
+        line-height: 1.2;
+        white-space: normal;
+        overflow-wrap: anywhere;
+        overflow: visible;
+        text-overflow: clip;
+    }
+    [data-testid="stMetricLabel"] {
+        font-size: clamp(0.8rem, 1vw, 0.95rem);
+    }
+    [data-testid="stMultiSelect"] [data-baseweb="select"] > div,
+    [data-testid="stMultiSelect"] [data-baseweb="select"] > div:hover,
+    [data-testid="stMultiSelect"] [data-baseweb="select"] > div:focus-within {
+        border: 0 !important;
+        outline: 0 !important;
+        box-shadow: none !important;
     }
     .kpi-note {
         color: #5a6772;
@@ -41,14 +59,13 @@ if df_source is None or df_source.empty:
     st.warning("Aucun dataset actif. Importez une source dans **Explorateur de Sources**.")
     st.stop()
 
-# Empreinte du dataset actif pour éviter les filtres résiduels (ex: années dans "service")
-dataset_fp = (
+# Empreinte du contenu pour éviter les filtres résiduels entre datasets de même schéma.
+dataset_identity = (
     f"{st.session_state.active_file_name}|"
     f"{st.session_state.active_subitem}|"
-    f"{st.session_state.clean_df is not None}|"
-    f"{df_source.shape}|"
-    f"{','.join(map(str, df_source.columns[:20]))}"
+    f"{st.session_state.clean_df is not None}"
 )
+dataset_fp = dataset_fingerprint(df_source, dataset_identity)
 if st.session_state.get("kpi_dataset_fp") != dataset_fp:
     st.session_state["kpi_dataset_fp"] = dataset_fp
     for k in [
@@ -58,6 +75,7 @@ if st.session_state.get("kpi_dataset_fp") != dataset_fp:
         "kpi_dms",
         "kpi_filter_services",
         "kpi_filter_years",
+        "kpi_filter_mapping_fp",
     ]:
         st.session_state.pop(k, None)
 
@@ -113,117 +131,125 @@ st.session_state.kpi_mapping = {
 }
 
 enriched = enrich_with_dms_and_year(df_source, date_in_col, date_out_col, dms_col)
+activity_mode = is_activity_dataset(enriched)
+
+filter_mapping_fp = repr((srv_col, date_in_col))
+if st.session_state.get("kpi_filter_mapping_fp") != filter_mapping_fp:
+    st.session_state["kpi_filter_mapping_fp"] = filter_mapping_fp
+    st.session_state.pop("kpi_filter_services", None)
+    st.session_state.pop("kpi_filter_years", None)
 
 # Filtres interactifs sécurisés
 filtered = enriched.copy()
 f1, f2, f3 = st.columns([2, 2, 1])
 
 if srv_col:
-    services_dispo = sorted(filtered[srv_col].dropna().astype(str).unique().tolist())
+    services_dispo = sorted(enriched[srv_col].dropna().astype(str).unique().tolist())
     current_srv_sel = [
         v for v in st.session_state.get("kpi_filter_services", services_dispo) if v in services_dispo
     ]
-    if not current_srv_sel and services_dispo:
-        current_srv_sel = services_dispo
     sel_services = f1.multiselect(
         f"Filtrer par {srv_col} :",
         services_dispo,
         default=current_srv_sel,
         key="kpi_filter_services",
     )
-    if sel_services:
-        filtered = filtered[filtered[srv_col].astype(str).isin(sel_services)]
+    filtered = filtered[filtered[srv_col].astype(str).isin(sel_services)]
 else:
     f1.caption("Filtre service/catégorie : mappez une colonne dans *Mapping*.")
 
-years_dispo = sorted(filtered["_annee_ref"].dropna().astype(int).unique().tolist())
+years_dispo = sorted(enriched["_annee_ref"].dropna().astype(int).unique().tolist())
 if years_dispo:
     current_yr_sel = [
         v for v in st.session_state.get("kpi_filter_years", years_dispo) if v in years_dispo
     ]
-    if not current_yr_sel:
-        current_yr_sel = years_dispo
     sel_years = f2.multiselect(
         "Filtrer par année :",
         years_dispo,
         default=current_yr_sel,
         key="kpi_filter_years",
     )
-    if sel_years:
-        filtered = filtered[
-            filtered["_annee_ref"].notna()
-            & filtered["_annee_ref"].astype(int).isin(sel_years)
-        ]
+    filtered = filtered[
+        filtered["_annee_ref"].notna()
+        & filtered["_annee_ref"].astype(int).isin(sel_years)
+    ]
 else:
-    f2.caption("Filtre année : aucune date valide détectée.")
+    f2.caption("Filtre année : aucune date valide détectée." if activity_mode else "Filtre année indisponible pour ce référentiel.")
 
 with f3:
     st.write("")
-    if st.button("Réinitialiser", use_container_width=True):
+    def reset_kpi_filters() -> None:
         for k in ["kpi_filter_services", "kpi_filter_years"]:
             st.session_state.pop(k, None)
-        st.rerun()
+
+    st.button("Réinitialiser", use_container_width=True, on_click=reset_kpi_filters)
 
 kpi = compute_kpi_summary(filtered, service_col=srv_col)
+if filtered.empty:
+    st.info("Aucune ligne ne correspond aux filtres sélectionnés. Modifiez ou réinitialisez les filtres.")
 
 st.markdown("---")
-k1, k2, k3, k4, k5 = st.columns(5)
-
 pct_scope = (len(filtered) / len(enriched) * 100.0) if len(enriched) else 0.0
-k1.metric("Volume d'admissions", f"{int(kpi['admissions']):,}".replace(",", " "))
-st.markdown(f"<div class='kpi-note'>{pct_scope:.1f}% du périmètre chargé</div>", unsafe_allow_html=True)
+if activity_mode:
+    st.subheader("Mode : Activité hospitalière")
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("Volume d'admissions", f"{int(kpi['admissions']):,}".replace(",", " "))
+    st.markdown(f"<div class='kpi-note'>{pct_scope:.1f}% du périmètre chargé</div>", unsafe_allow_html=True)
 
-dms_series = filtered["_dms_jours"].dropna()
-k2.metric(
-    "DMS moyenne (jours)",
-    f"{kpi['dms_moyenne']:.2f}" if kpi["dms_moyenne"] is not None else "N/A",
-)
-if not dms_series.empty:
+    dms_series = filtered["_dms_jours"].dropna()
+    k2.metric(
+        "DMS moyenne (jours)",
+        f"{kpi['dms_moyenne']:.2f}" if kpi["dms_moyenne"] is not None else "N/A",
+    )
+    if not dms_series.empty:
+        st.markdown(
+            f"<div class='kpi-note'>Médiane : {dms_series.median():.2f} j · [{dms_series.min():.1f}–{dms_series.max():.1f}] j</div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown("<div class='kpi-note'>DMS indisponible dans le périmètre filtré</div>", unsafe_allow_html=True)
+
+    k3.metric(
+        "Services / Entités",
+        f"{int(kpi['nb_services'])}" if kpi["nb_services"] is not None else "—",
+    )
+    if srv_col and not filtered.empty:
+        top_counts = filtered[srv_col].astype(str).value_counts()
+        top_share = top_counts.iloc[0] / len(filtered) * 100.0
+        st.markdown(
+            f"<div class='kpi-note'>Top 1 : {top_counts.index[0][:22]} ({top_share:.1f}%)</div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown("<div class='kpi-note'>Répartition non mappée</div>", unsafe_allow_html=True)
+
+    if kpi["variation_pct"] is not None:
+        k4.metric(
+            f"Évolution {kpi['annee_n']} vs {kpi['annee_n_1']}",
+            f"{int(kpi['adm_n']):,}".replace(",", " "),
+            delta=f"{kpi['variation_pct']:+.1f}%",
+        )
+        st.markdown(
+            f"<div class='kpi-note'>Réf. {kpi['annee_n_1']} : {int(kpi['adm_n_1']):,}</div>".replace(",", " "),
+            unsafe_allow_html=True,
+        )
+    else:
+        k4.metric("Évolution N vs N-1", "N/A")
+        st.markdown("<div class='kpi-note'>2 années valides requises</div>", unsafe_allow_html=True)
+else:
+    st.subheader("Mode : Référentiel / Annuaire")
+    k1, k2, k3 = st.columns(3)
+    k1.metric("Références", f"{len(filtered):,}".replace(",", " "))
+    st.markdown(f"<div class='kpi-note'>{pct_scope:.1f}% du périmètre chargé</div>", unsafe_allow_html=True)
+    k2.metric("Colonnes", filtered.shape[1])
+    k3.metric("Doublons (périmètre)", int(filtered.duplicated().sum()))
+
+if activity_mode:
+    k5.metric("Doublons (périmètre)", int(filtered.duplicated().sum()))
     st.markdown(
-        f"<div class='kpi-note'>Médiane : {dms_series.median():.2f}j · [{dms_series.min():.1f}–{dms_series.max():.1f}]</div>",
+        f"<div class='kpi-note'>Colonnes : {filtered.shape[1]}</div>",
         unsafe_allow_html=True,
     )
-else:
-    st.markdown("<div class='kpi-note'>Dates entrée/sortie ou DMS absentes</div>", unsafe_allow_html=True)
-
-k3.metric(
-    "Services / Entités",
-    f"{int(kpi['nb_services'])}" if kpi["nb_services"] is not None else "N/A",
-)
-if srv_col and not filtered.empty:
-    top_counts = filtered[srv_col].astype(str).value_counts()
-    top_share = top_counts.iloc[0] / len(filtered) * 100.0
-    st.markdown(
-        f"<div class='kpi-note'>Top 1 : {top_counts.index[0][:22]} ({top_share:.1f}%)</div>",
-        unsafe_allow_html=True,
-    )
-else:
-    st.markdown("<div class='kpi-note'>Répartition non mappée</div>", unsafe_allow_html=True)
-
-if kpi["variation_pct"] is not None:
-    k4.metric(
-        f"Évolution {kpi['annee_n']} vs {kpi['annee_n_1']}",
-        f"{int(kpi['adm_n']):,}".replace(",", " "),
-        delta=f"{kpi['variation_pct']:+.1f}%",
-    )
-    st.markdown(
-        f"<div class='kpi-note'>Réf. {kpi['annee_n_1']} : {int(kpi['adm_n_1']):,}</div>".replace(",", " "),
-        unsafe_allow_html=True,
-    )
-else:
-    k4.metric(
-        "Évolution N vs N-1",
-        "N/A",
-        help="Nécessite au moins 2 années distinctes dans la colonne de date d'admission.",
-    )
-    st.markdown("<div class='kpi-note'>2 années requises</div>", unsafe_allow_html=True)
-
-dup_filtered = int(filtered.duplicated().sum())
-k5.metric("Doublons (périmètre)", dup_filtered)
-st.markdown(
-    f"<div class='kpi-note'>Colonnes : {filtered.shape[1]}</div>",
-    unsafe_allow_html=True,
-)
 
 st.markdown("---")
 tab_overview, tab_services, tab_quality, tab_data = st.tabs(
@@ -235,43 +261,56 @@ with tab_overview:
     with g1:
         if srv_col and not filtered.empty:
             rep_srv = filtered[srv_col].astype(str).value_counts().reset_index()
-            rep_srv.columns = ["Service", "Admissions"]
+            rep_srv.columns = ["Service", "Volume (lignes)"]
             fig_srv = px.bar(
                 rep_srv.head(15),
-                x="Admissions",
+                x="Volume (lignes)",
                 y="Service",
                 orientation="h",
-                title="Top 15 services / catégories par volume",
-                color="Admissions",
+                title="Top 15 services / catégories — volume (lignes)",
+                color="Volume (lignes)",
                 color_continuous_scale="Teal",
+                template="plotly_white",
             )
-            fig_srv.update_layout(yaxis={"categoryorder": "total ascending"})
+            fig_srv.update_layout(
+                yaxis={"categoryorder": "total ascending", "title": "Service / catégorie"},
+                xaxis_title="Nombre de lignes",
+                coloraxis_colorbar_title="Lignes",
+            )
             st.plotly_chart(fig_srv, use_container_width=True)
         else:
-            st.info("Mappez une colonne **Service / Pôle / Catégorie** pour afficher ce graphique.")
+            if srv_col:
+                st.info("Aucune donnée de service ne correspond aux filtres sélectionnés.")
+            else:
+                st.info("Mappez une colonne **Service / Pôle / Catégorie** pour afficher ce graphique.")
 
     with g2:
-        if filtered["_mois_ref"].notna().any():
+        if activity_mode and filtered["_mois_ref"].notna().any():
             serie_temps = (
                 filtered.dropna(subset=["_mois_ref"])
                 .groupby("_mois_ref")
                 .size()
-                .reset_index(name="Admissions")
+                .reset_index(name="Volume (lignes)")
                 .sort_values("_mois_ref")
             )
-            serie_temps["Moyenne_mobile_3M"] = serie_temps["Admissions"].rolling(3, min_periods=1).mean()
+            serie_temps["Moyenne mobile (3 mois)"] = serie_temps["Volume (lignes)"].rolling(3, min_periods=1).mean()
             fig_t = px.line(
                 serie_temps,
                 x="_mois_ref",
-                y=["Admissions", "Moyenne_mobile_3M"],
+                y=["Volume (lignes)", "Moyenne mobile (3 mois)"],
                 markers=True,
-                title="Évolution mensuelle & moyenne mobile (3 mois)",
+                title="Évolution mensuelle du volume (lignes)",
+                color_discrete_sequence=["#0F766E", "#F59E0B"],
+                template="plotly_white",
             )
+            fig_t.update_layout(xaxis_title="Mois", yaxis_title="Nombre de lignes")
             st.plotly_chart(fig_t, use_container_width=True)
+        elif activity_mode:
+            st.info("Aucune date d'activité valide ne correspond aux filtres sélectionnés.")
         else:
-            st.info("Sélectionnez une **Date d'admission** valide pour afficher la série temporelle.")
+            st.info("Série mensuelle masquée : ce dataset est un référentiel sans date d'activité.")
 
-    if filtered["_annee_ref"].notna().any():
+    if activity_mode and filtered["_annee_ref"].notna().any():
         yr_tbl = (
             filtered.dropna(subset=["_annee_ref"])
             .assign(_annee_int=lambda d: d["_annee_ref"].astype(int))
@@ -292,14 +331,14 @@ with tab_overview:
 with tab_services:
     if srv_col and not filtered.empty:
         grp = (
-            filtered.groupby(filtered[srv_col].astype(str))
+            filtered            .groupby(filtered[srv_col].astype(str))
             .agg(
                 Volume=("_dms_jours", "size"),
                 DMS_moyenne=("_dms_jours", "mean"),
                 DMS_mediane=("_dms_jours", "median"),
             )
+            .rename_axis("Service")
             .reset_index()
-            .rename(columns={"index": "Service"})
             .sort_values("Volume", ascending=False)
         )
         grp["Part_%"] = grp["Volume"] / max(len(filtered), 1) * 100.0
@@ -309,9 +348,12 @@ with tab_services:
             grp.head(20),
             x="Service",
             y="Volume",
-            title="Pareto des volumes par service (Top 20)",
+            title="Pareto des volumes par service — nombre de lignes (Top 20)",
             hover_data=["Part_%", "Cumul_%", "DMS_moyenne"],
+            color_discrete_sequence=["#0F766E"],
+            template="plotly_white",
         )
+        fig_pareto.update_layout(xaxis_title="Service / catégorie", yaxis_title="Nombre de lignes")
         st.plotly_chart(fig_pareto, use_container_width=True)
 
         if filtered["_dms_jours"].notna().any():
@@ -321,13 +363,18 @@ with tab_services:
                 y="DMS_moyenne",
                 title="DMS moyenne par service (en jours)",
                 color="DMS_moyenne",
-                color_continuous_scale="Blues",
+                color_continuous_scale="Tealgrn",
+                template="plotly_white",
             )
+            fig_dms.update_layout(xaxis_title="Service / catégorie", yaxis_title="DMS moyenne (jours)")
             st.plotly_chart(fig_dms, use_container_width=True)
 
         st.dataframe(grp, use_container_width=True, hide_index=True)
     else:
-        st.info("Aucune colonne service sélectionnée pour l'analyse de concentration.")
+        if srv_col:
+            st.info("Aucune donnée ne correspond aux filtres sélectionnés.")
+        else:
+            st.info("Aucune colonne service sélectionnée pour l'analyse de concentration.")
 
 with tab_quality:
     cov_df = pd.DataFrame(
@@ -347,7 +394,10 @@ with tab_quality:
         orientation="h",
         title="Taux de complétude par colonne (%)",
         range_x=[0, 100],
+        color_discrete_sequence=["#0F766E"],
+        template="plotly_white",
     )
+    fig_cov.update_layout(xaxis_title="Complétude (%)", yaxis_title="Colonne")
     st.plotly_chart(fig_cov, use_container_width=True)
     st.dataframe(cov_df, use_container_width=True, hide_index=True)
 

@@ -1,12 +1,14 @@
 import hashlib
 import os
 import sqlite3
+import stat
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 
 DB_SYSTEM_PATH = "system_auth_phase1.db"
 UPLOAD_DIR = "uploads_phase1"
+MIN_PASSWORD_LENGTH = 8
 
 
 def ensure_upload_dir() -> None:
@@ -24,6 +26,18 @@ def get_connection() -> sqlite3.Connection:
 def hash_password_sha256(password: str) -> str:
     """Retourne l'empreinte SHA-256 hexadécimale d'un mot de passe."""
     return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+
+def _managed_upload_path(path: str) -> Optional[str]:
+    """Retourne le chemin absolu s'il se trouve dans le répertoire des imports."""
+    upload_dir = os.path.abspath(UPLOAD_DIR)
+    absolute_path = os.path.abspath(path)
+    try:
+        if os.path.commonpath((upload_dir, absolute_path)) == upload_dir:
+            return absolute_path
+    except ValueError:
+        return None
+    return None
 
 
 def init_system_db() -> None:
@@ -99,6 +113,8 @@ def create_user(username: str, password: str, nom_complet: str, role: str) -> Tu
     username = username.strip()
     if not username or not password or not nom_complet.strip():
         return False, "Tous les champs sont obligatoires."
+    if len(password) < MIN_PASSWORD_LENGTH:
+        return False, f"Le mot de passe doit contenir au moins {MIN_PASSWORD_LENGTH} caractères."
 
     conn = get_connection()
     cursor = conn.cursor()
@@ -118,22 +134,39 @@ def create_user(username: str, password: str, nom_complet: str, role: str) -> Tu
 def delete_user(username: str) -> Tuple[bool, str]:
     """Supprime un utilisateur et ses métadonnées associées."""
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT chemin_fichier FROM bases_importees WHERE username = ?", (username,))
-    chemins = [r[0] for r in cursor.fetchall()]
+    try:
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        cursor.execute("SELECT role FROM utilisateurs WHERE username = ?", (username,))
+        user = cursor.fetchone()
+        if user is None:
+            conn.rollback()
+            return False, "Utilisateur introuvable."
 
-    cursor.execute("DELETE FROM utilisateurs WHERE username = ?", (username,))
-    affected = cursor.rowcount
-    conn.commit()
-    conn.close()
+        if user[0] == "Administrateur":
+            cursor.execute(
+                "SELECT COUNT(*) FROM utilisateurs WHERE role = ?",
+                ("Administrateur",),
+            )
+            if cursor.fetchone()[0] <= 1:
+                conn.rollback()
+                return False, "Impossible de supprimer le dernier compte Administrateur."
 
-    if affected == 0:
-        return False, "Utilisateur introuvable."
+        cursor.execute(
+            "SELECT chemin_fichier FROM bases_importees WHERE username = ?",
+            (username,),
+        )
+        chemins = [row[0] for row in cursor.fetchall()]
+        cursor.execute("DELETE FROM utilisateurs WHERE username = ?", (username,))
+        conn.commit()
+    finally:
+        conn.close()
 
     for path in chemins:
-        if os.path.exists(path):
+        managed_path = _managed_upload_path(path)
+        if managed_path and os.path.isfile(managed_path):
             try:
-                os.remove(path)
+                os.remove(managed_path)
             except OSError:
                 pass
     return True, f"Compte `{username}` supprimé."
@@ -188,13 +221,28 @@ def list_all_imports() -> pd.DataFrame:
     conn = get_connection()
     df = pd.read_sql_query(
         """
-        SELECT id, username, nom_fichier, type_fichier, date_import
+        SELECT id, username, nom_fichier, type_fichier, date_import, chemin_fichier
         FROM bases_importees
         ORDER BY date_import DESC
         """,
         conn,
     )
     conn.close()
+    file_stats = []
+    for path in df["chemin_fichier"]:
+        managed_path = _managed_upload_path(path)
+        if managed_path is None:
+            file_stats.append((False, 0))
+            continue
+        try:
+            file_info = os.stat(managed_path)
+        except FileNotFoundError:
+            file_stats.append((False, 0))
+            continue
+        is_file = stat.S_ISREG(file_info.st_mode)
+        file_stats.append((is_file, file_info.st_size if is_file else 0))
+    df["fichier_present"] = [present for present, _ in file_stats]
+    df["taille_octets"] = [size for _, size in file_stats]
     return df
 
 
@@ -208,12 +256,12 @@ def delete_import_record(import_id: int) -> Tuple[bool, str]:
         conn.close()
         return False, "Enregistrement introuvable."
 
-    file_path = row[0]
+    file_path = _managed_upload_path(row[0])
     cursor.execute("DELETE FROM bases_importees WHERE id = ?", (import_id,))
     conn.commit()
     conn.close()
 
-    if os.path.exists(file_path):
+    if file_path and os.path.isfile(file_path):
         try:
             os.remove(file_path)
         except OSError:

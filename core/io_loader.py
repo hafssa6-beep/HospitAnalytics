@@ -1,3 +1,5 @@
+import codecs
+import csv
 import os
 import sqlite3
 from typing import List, Optional, Tuple
@@ -5,12 +7,44 @@ from typing import List, Optional, Tuple
 import pandas as pd
 import streamlit as st
 
-CSV_ENCODINGS = ["utf-8", "latin-1", "cp1252", "iso-8859-1"]
+CSV_ENCODINGS = ["utf-8-sig", "cp1252", "latin-1"]
+CSV_DELIMITERS = ",;\t"
 
 
 def get_file_mtime(file_path: str) -> float:
     """Retourne le timestamp de modification pour invalider le cache si le fichier change."""
     return os.path.getmtime(file_path) if os.path.exists(file_path) else 0.0
+
+
+@st.cache_data(show_spinner=False)
+def detect_csv_format(file_path: str, mtime: float) -> Tuple[str, str]:
+    """Détecte l'encodage et le séparateur parmi les formats CSV pris en charge."""
+    with open(file_path, "rb") as csv_file:
+        sample = csv_file.read(64 * 1024)
+
+    encoding = "utf-8-sig"
+    for candidate in CSV_ENCODINGS:
+        decoder = codecs.getincrementaldecoder(candidate)()
+        try:
+            with open(file_path, "rb") as csv_file:
+                while True:
+                    chunk = csv_file.read(64 * 1024)
+                    if not chunk:
+                        break
+                    decoder.decode(chunk)
+                decoder.decode(b"", final=True)
+            encoding = candidate
+            break
+        except UnicodeDecodeError:
+            continue
+
+    text_sample = sample.decode(encoding)
+
+    try:
+        delimiter = csv.Sniffer().sniff(text_sample, delimiters=CSV_DELIMITERS).delimiter
+    except csv.Error:
+        delimiter = ","
+    return encoding, delimiter
 
 
 @st.cache_data(show_spinner=False)
@@ -45,13 +79,9 @@ def load_dataframe(
     ext = file_ext.lower()
     try:
         if ext == "csv":
-            for enc in CSV_ENCODINGS:
-                try:
-                    df = pd.read_csv(file_path, encoding=enc)
-                    return df, None
-                except UnicodeDecodeError:
-                    continue
-            return None, "Impossible de décoder le fichier CSV (encodages testés : utf-8, latin-1, cp1252, iso-8859-1)."
+            encoding, delimiter = detect_csv_format(file_path, mtime)
+            df = pd.read_csv(file_path, encoding=encoding, sep=delimiter)
+            return df, None
 
         if ext in ("xlsx", "xls"):
             target = sheet_or_table if sheet_or_table else 0
@@ -59,6 +89,8 @@ def load_dataframe(
             return df, None
 
         if ext in ("db", "sqlite"):
+            if not os.path.isfile(file_path):
+                return None, f"Le fichier SQLite référencé est introuvable sur le disque : {file_path}"
             tables = list_sqlite_tables(file_path, mtime)
             if not tables:
                 return None, "Aucune table trouvée dans cette base SQLite."

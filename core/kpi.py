@@ -1,7 +1,17 @@
+import hashlib
 from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
+
+
+def dataset_fingerprint(df: pd.DataFrame, identity: str = "") -> str:
+    """Construit une empreinte stable du schéma et du contenu du dataset."""
+    digest = hashlib.sha256()
+    digest.update(identity.encode("utf-8"))
+    digest.update(repr(tuple((str(col), str(dtype)) for col, dtype in zip(df.columns, df.dtypes))).encode("utf-8"))
+    digest.update(pd.util.hash_pandas_object(df, index=True).values.tobytes())
+    return digest.hexdigest()
 
 
 def guess_column(columns: List[str], keywords: List[str]) -> Optional[str]:
@@ -38,7 +48,7 @@ def enrich_with_dms_and_year(
         dt_in = pd.to_datetime(enriched[date_entree_col], errors="coerce", dayfirst=True)
         enriched["_date_entree_dt"] = dt_in
         enriched["_annee_ref"] = dt_in.dt.year
-        enriched["_mois_ref"] = dt_in.dt.to_period("M").astype(str)
+        enriched["_mois_ref"] = dt_in.dt.strftime("%Y-%m")
     else:
         enriched["_date_entree_dt"] = pd.NaT
         enriched["_annee_ref"] = np.nan
@@ -61,6 +71,16 @@ def enrich_with_dms_and_year(
         enriched["_dms_jours"] = np.nan
 
     return enriched
+
+
+def is_activity_dataset(df_enriched: pd.DataFrame) -> bool:
+    """Indique si le dataset contient des dates d'activité ou une DMS exploitable."""
+    has_activity_dates = (
+        "_date_entree_dt" in df_enriched.columns
+        and df_enriched["_date_entree_dt"].notna().any()
+    )
+    has_dms = "_dms_jours" in df_enriched.columns and df_enriched["_dms_jours"].notna().any()
+    return bool(has_activity_dates or has_dms)
 
 
 def compute_kpi_summary(
